@@ -74,6 +74,12 @@ The actuator length L the model needs comes either from Unity (rest length + off
 or from another program sending `L,<thumb_mm>,<index_mm>` on UDP 5013 (`--length-source external`, or press L in the
 relay window to switch while running; `tools/send_actuator_length.py` is a test sender and documents the format).
 
+The fingertip (cutaneous) modules are on/off for now (`--cutaneous onoff`, the default; `tools/cutaneous_switch.py`):
+a fingertip presses when Unity's pad force rises above 0.10 N and releases below 0.05 N, stays pressed at least 0.15 s,
+and releases at once when Unity goes silent. The `H` line's pad slots then carry P = 1 (press) or 0 (release) with
+U = V = 0, so the sketch only has to read P > 0.5. `--cutaneous force` (or press C) passes Unity's P, U, V through
+unchanged. The sketch does not drive a fingertip pump yet (M1 is free for the index module).
+
 ## Script reference
 
 Execution order matters: the hand is built first, objects react to it, forces are computed from the *real* fingertips,

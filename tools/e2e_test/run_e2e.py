@@ -12,6 +12,9 @@ follows when Unity stops, and that the Arduino's own prints reach the relay cons
 Part 2 drives the relay with fake_unity.py at a force inside the actuator's range.
 Part 3 feeds the relay actuator lengths from another program (send_actuator_length.py),
 the --length-source external path, and checks the fallback to Unity's L when they stop.
+Part 4 checks the fingertip on/off mode (--cutaneous onoff, the default): a pulsing pad
+force becomes clean press / release lines, a force below the threshold stays released.
+Part 1 runs the relay with --cutaneous force, so Unity's raw pad force reaches the parser.
 """
 import csv
 import os
@@ -57,7 +60,8 @@ fake_log = os.path.join(OUT, "arduino_received.csv")
 fake = subprocess.Popen([os.path.join(OUT, "test_link"), "fake", fake_log], stdin=master, stdout=master)
 bridge_out = open(os.path.join(OUT, "bridge.txt"), "w")
 bridge = subprocess.Popen([sys.executable, os.path.join(TOOLS, "glove_serial_bridge.py"), "--port", os.ttyname(slave),
-                           "--reset-wait", "0.2", "--bind", "127.0.0.1", "--broadcast", "127.0.0.1", "--seconds", "5"],
+                           "--reset-wait", "0.2", "--bind", "127.0.0.1", "--broadcast", "127.0.0.1", "--seconds", "5",
+                           "--cutaneous", "force"],
                           stdout=bridge_out, stderr=subprocess.STDOUT)
 time.sleep(0.8)
 unity = subprocess.run(["mono", os.path.join(OUT, "tests.exe")], cwd=OUT, capture_output=True, text=True)
@@ -179,6 +183,38 @@ check(len(after) > 20 and all(abs(float(r["ixL_used_mm"]) - 100.0) < 0.01 for r 
 rows3 = [{k: float(v) for k, v in r.items()} for r in csv.DictReader(open(fake_log3))]
 check(any(abs(r["ixBar"] - want_ext) < 2e-3 for r in rows3) and any(abs(r["ixBar"] - want_uni) < 2e-3 for r in rows3),
       "the Arduino received both pressures (external L, then Unity's L)")
+
+# ---- 4. fingertips on/off: --cutaneous onoff (default) ---------------------------------
+# Fake Unity: index pad force 0.3 N switching on/off every 0.5 s; thumb 0.03 N (below the 0.10 N
+# ON threshold) the whole time. The parser must see index P = 1 / 0 only, U = V = 0, thumb P = 0.
+master4, slave4 = pty.openpty()
+tty.setraw(slave4)
+fake_log4 = os.path.join(OUT, "arduino_received_4.csv")
+relay_log4 = os.path.join(OUT, "relay_log_4.csv")
+fake4 = subprocess.Popen([os.path.join(OUT, "test_link"), "fake", fake_log4], stdin=master4, stdout=master4)
+bridge4 = subprocess.Popen([sys.executable, os.path.join(TOOLS, "glove_serial_bridge.py"), "--port", os.ttyname(slave4),
+                            "--reset-wait", "0.2", "--bind", "127.0.0.1", "--broadcast", "127.0.0.1", "--seconds", "3.6",
+                            "--log", relay_log4, "--quiet"], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+time.sleep(0.6)
+fu4 = subprocess.Popen([sys.executable, os.path.join(TOOLS, "fake_unity.py"), "--index-t", "0", "--index-p", "0.3",
+                        "--thumb-p", "0.03", "--pulse", "0.5"], stdout=subprocess.DEVNULL)
+time.sleep(2.4)
+fu4.terminate()
+bridge4.wait()
+time.sleep(0.3)
+fake4.terminate()
+rows4 = [{k: float(v) for k, v in r.items()} for r in csv.DictReader(open(fake_log4))]
+ix = [r["ixP"] for r in rows4]
+rises = sum(1 for a, b in zip(ix, ix[1:]) if a == 0.0 and b == 1.0)
+check(len(rows4) > 100 and set(ix) <= {0.0, 1.0}, "index pad slot carries only 1 (press) / 0 (release): %s" % sorted(set(ix)))
+check(rises >= 2, "pulsing 0.3 N -> %d separate presses (fake Unity switches every 0.5 s)" % rises)
+check(all(r["ixU"] == 0 and r["ixV"] == 0 and r["thU"] == 0 and r["thV"] == 0 for r in rows4), "no tilt sent in on/off mode")
+check(all(r["thP"] == 0 for r in rows4), "thumb 0.03 N (below the 0.10 N threshold) -> never pressed")
+check(rows4 and rows4[-1]["ixP"] == 0.0, "Unity stops -> released")
+log4 = list(csv.DictReader(open(relay_log4)))
+check(log4 and all(r["cut_mode"] == "onoff" for r in log4)
+      and all((r["ixCut"] == "1") == (float(r["ixP"]) > 0.10) for r in log4 if float(r["ixP"]) in (0.0, 0.3)),
+      "relay log: ixCut follows the raw pad force (0.3 N -> 1, 0 -> 0 after the minimum ON time)")
 
 print("\n%s" % ("ALL PASSED" if not fails else "%d FAILED" % len(fails)))
 sys.exit(1 if fails else 0)

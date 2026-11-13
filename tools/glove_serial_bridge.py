@@ -26,12 +26,23 @@ Where L comes from (--length-source, or press L in this window to switch live):
             "nan" or older than --length-timeout falls back to Unity's L.
 The status line marks each L with u (Unity) or e (external).
 
+Fingertip (cutaneous) modules (--cutaneous, or press C in this window to switch live):
+  onoff     (default) each fingertip is either pressing or not. The relay turns Unity's
+            pad force P into ON / OFF with tools/cutaneous_switch.py: ON above --cut-on N,
+            OFF below --cut-off N (hysteresis), ON for at least --cut-min-on s, OFF at once
+            when Unity goes silent. The pad slots of the H line then carry
+            P = --cut-level (1.0) when ON, 0 when OFF, and U = V = 0.
+            The Arduino only needs "P > 0.5 -> press".
+  force     the pad force P and tilt U, V from Unity, passed through unchanged
+            (for force-controlled / tilting fingertips later).
+The status line shows ON / off per fingertip.
+
 To the Arduino it sends one text line, RATE times per second (default 50):
 
     H,<seq>,<thP>,<thU>,<thV>,<thBar>,<ixP>,<ixU>,<ixV>,<ixBar>*<cs>
 
-per finger: P pressing force on the pad (N), U/V tilt (N), Bar target pressure of
-the dorsal actuator (bar; --rest-bar = no force, lower = more force);
+per finger: P pressing force on the pad (N) -- or, in --cutaneous onoff, 1 = press /
+0 = release --, U/V tilt (N; 0 in onoff), Bar target pressure of the dorsal actuator (bar; --rest-bar = no force, lower = more force);
 cs = XOR of every character before '*', two hex digits. Parsed on the Arduino
 by arduino/GloveSerialLink/GloveSerialLink.h. (The old torque line started with
 'G'; an old sketch ignores 'H' lines and stays at rest instead of misreading them.)
@@ -52,6 +63,7 @@ Usage
 Options: --baud 115200  --rate 50  --timeout 0.2  --log run.csv  --quiet
          --dorsal-arm 0.012  --rest-bar 1.0  --model tools/actuator_model/pfl_coefficients.json
          --length-source unity|external  --length-port 5013  --length-timeout 0.5
+         --cutaneous onoff|force  --cut-on 0.10  --cut-off 0.05  --cut-min-on 0.15  --cut-level 1.0
 """
 import argparse
 import math
@@ -212,6 +224,22 @@ def fmt_length(sent, used, src=""):
     return "%s>%.0f%s" % (("%.0f" % sent) if isinstance(sent, float) and math.isfinite(sent) else "?", used, src)
 
 
+def cutaneous_pads(mode, cut, targets, fresh, now):
+    """The (P, U, V) per finger for the H line. onoff: (level, 0, 0) or zeros; force: Unity's values."""
+    if mode == "force":
+        cut.reset()
+        return [t[:3] for t in targets]
+    if not fresh:
+        cut.reset()                       # Unity silent -> release at once
+    return [cut.pad(i, t[0], now) for i, t in enumerate(targets)]
+
+
+def cut_describe(mode, cut):
+    if mode == "force":
+        return "force (Unity's P, U, V passed through)"
+    return "on/off (ON above %.2f N, OFF below %.2f N, at least %.2f s)" % (cut.on_n, cut.off_n, cut.min_on_s)
+
+
 def open_serial(port, baud, reset_wait):
     import serial   # pyserial
     s = serial.Serial()
@@ -229,7 +257,10 @@ def open_serial(port, baud, reset_wait):
 # --------------------------------------------------------------------- main
 def run(args):
     from dorsal_pressure import DorsalPressure, load_model
+    from cutaneous_switch import CutaneousSwitch
     dp = DorsalPressure(load_model(args.model), rest_bar=args.rest_bar)
+    cut = CutaneousSwitch(args.cut_on, args.cut_off, args.cut_min_on, args.cut_level)
+    cut_mode = args.cutaneous
     print("force model %s: L %g-%g mm, rest %.2f bar, dorsal arm %.4f m" % (
         dp.model.model_id, dp.l_min, dp.l_max, dp.rest_bar, args.dorsal_arm))
     ext = ExternalLengths(args.length_bind, args.length_port, args.length_timeout)
@@ -240,6 +271,9 @@ def run(args):
     print("dorsal length L from %s%s" % (
         "Unity (naive flexion estimate)" if source == "unity" else "external program on UDP %d" % args.length_port,
         "  -- press L%s to switch" % ("" if keys.mode == "win" else " + Enter") if keys.mode else ""))
+    print("fingertips: %s%s" % (
+        cut_describe(cut_mode, cut),
+        "  -- press C%s to switch" % ("" if keys.mode == "win" else " + Enter") if keys.mode else ""))
     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     udp.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
@@ -262,7 +296,8 @@ def run(args):
     if log:
         log.write("t,seq,fresh,len_source,"
                   "thP,thU,thV,thT,thL_unity_mm,thL_ext_mm,thL_src,thL_used_mm,thF_N,thBar,thBranch,"
-                  "ixP,ixU,ixV,ixT,ixL_unity_mm,ixL_ext_mm,ixL_src,ixL_used_mm,ixF_N,ixBar,ixBranch\n")
+                  "ixP,ixU,ixV,ixT,ixL_unity_mm,ixL_ext_mm,ixL_src,ixL_used_mm,ixF_N,ixBar,ixBranch,"
+                  "cut_mode,thCut,ixCut\n")
 
     host, last_rx, arrival = None, -1e9, 0.0
     seq, trust, latest = 0, 0.0, ZERO
@@ -279,7 +314,12 @@ def run(args):
             now = time.time()
 
             # ---- keys and external lengths -------------------------------------------
-            if "l" in keys.keys():
+            pressed = keys.keys()
+            if "c" in pressed:
+                cut_mode = "force" if cut_mode == "onoff" else "onoff"
+                cut.reset()
+                print("\nfingertips now: %s" % cut_describe(cut_mode, cut))
+            if "l" in pressed:
                 source = "external" if source == "unity" else "unity"
                 print("\ndorsal length L now from %s" % (
                     "Unity (naive flexion estimate)" if source == "unity" else "external program on UDP %d%s" % (
@@ -313,7 +353,8 @@ def run(args):
                     next_send = now + period
                 lens = choose_lengths(source, [t[4] for t in targets], ext, now)
                 dorsal = dorsal_targets(dp, targets, args.dorsal_arm, [l for l, _ in lens])
-                line = make_line(seq, [t[:3] for t in targets], [d[2] for d in dorsal])
+                pads = cutaneous_pads(cut_mode, cut, targets, fresh, now)
+                line = make_line(seq, pads, [d[2] for d in dorsal])
                 if ser is not None:
                     try:
                         ser.write(line.encode("ascii"))
@@ -336,6 +377,7 @@ def run(args):
                         cols += ["%.5f" % x for x in t[:4]] + [
                             "%.2f" % t[4], "%.2f" % e if e is not None else "", lens[i][1], "%.2f" % used,
                             "%.4f" % force, "%.4f" % bar, branch]
+                    cols += [cut_mode] + ["%d" % on for on in cut.on]
                     log.write("%.4f,%d,%d,%s,%s\n" % (now - t0, seq, int(fresh), source, ",".join(cols)))
 
             # ---- reconnect a lost port ---------------------------------------------------
@@ -396,9 +438,10 @@ def run(args):
                     lsrc = "L: ext, none yet"
                 else:
                     lsrc = "L: ext %.0fms" % (1000 * ext.age(now))
-                print("\r[%s | %s | %s] seq %d  thumb P %.2f F %.2f L %s %.2fbar | index P %.2f F %.2f L %s %.2fbar%s | %d lines   " % (
-                    link, port, lsrc, seq, targets[0][0], d[0][0], fmt_length(lens[0][0], d[0][1], lens[0][1]), d[0][2],
-                    targets[1][0], d[1][0], fmt_length(lens[1][0], d[1][1], lens[1][1]), d[1][2],
+                tip = [("ON " if on else "off") if cut_mode == "onoff" else "frc" for on in cut.on]
+                print("\r[%s | %s | %s] seq %d  thumb P %.2f %s F %.2f L %s %.2fbar | index P %.2f %s F %.2f L %s %.2fbar%s | %d lines   " % (
+                    link, port, lsrc, seq, targets[0][0], tip[0], d[0][0], fmt_length(lens[0][0], d[0][1], lens[0][1]), d[0][2],
+                    targets[1][0], tip[1], d[1][0], fmt_length(lens[1][0], d[1][1], lens[1][1]), d[1][2],
                     " " + d[1][3][:3] if d[1][2] < dp.rest_bar else "", lines_sent), end="", flush=True)
 
             if args.seconds and now - t0 > args.seconds:
@@ -454,6 +497,15 @@ def main():
     ap.add_argument("--length-bind", default="0.0.0.0", help="address to listen on for external lengths")
     ap.add_argument("--length-timeout", type=float, default=0.5,
                     help="an external length older than this (s) falls back to Unity's L")
+    ap.add_argument("--cutaneous", choices=("onoff", "force"), default="onoff",
+                    help="fingertip modules: onoff = press / release (default), force = pass Unity's P, U, V through "
+                         "(press C to switch while running)")
+    ap.add_argument("--cut-on", type=float, default=0.10, help="onoff: pad force P above this turns a fingertip ON (N)")
+    ap.add_argument("--cut-off", type=float, default=0.05,
+                    help="onoff: P below this turns it OFF (N); must be below --cut-on")
+    ap.add_argument("--cut-min-on", type=float, default=0.15,
+                    help="onoff: a fingertip stays ON at least this long (s), so a short tap still moves the pump")
+    ap.add_argument("--cut-level", type=float, default=1.0, help="onoff: the P value sent for ON (the Arduino reads P > 0.5)")
     ap.add_argument("--dry-run", action="store_true", help="no Arduino: print the lines")
     ap.add_argument("--list", action="store_true", help="list serial ports and exit")
     ap.add_argument("--quiet", action="store_true")
@@ -463,6 +515,8 @@ def main():
         return list_ports()
     if not args.port and not args.dry_run:
         ap.error("give --port (see --list), or --dry-run")
+    if not args.cut_off < args.cut_on:
+        ap.error("--cut-off must be below --cut-on")
     run(args)
 
 
