@@ -43,8 +43,38 @@ public sealed class HandImageFit
     public static float KnuckleWeight = 3f;
     public static float KnuckleMinSide = 0.15f, KnuckleSideFraction = 0.5f;
     public static float TemporalPosWeight = 0.4f;    // per palm length of change from the previous image (simulated 8 px noise: 0.05 -> jumps in 56/145 images, 0.4 -> 0)
+    // ...and per palm length of change ALONG THE CAMERA RAY (depth), kept apart because StillHoldGain acts on it: one image shows
+    // where the hand is sideways far better than how far away it is. Raising it always (1.2) halved the depth jitter but left the
+    // hand ~1 cm further behind when reaching (replay lab 13/11).
+    public static float TemporalDepthWeight = 0.4f;
     public static float TemporalRotWeight = 0.012f;  // per degree of change from the previous image (recording: 0.006 -> rotation > 5 degrees/frame 102 times, 0.012 -> 38)
     public static float TemporalAngleWeight = 0.006f;
+    // STILL IMAGE: while the points the model is sure of have, on average, barely moved since the previous image (ImageMotionMean
+    // below StillMotionLow palm lengths, fading out up to StillMotionHigh), the wrist rotation and depth are held StillHoldGain times
+    // closer to the previous image (StillHoldAngles: the finger angles too). 1 = off.
+    // Why: with the palm turned towards the camera and the two fingers pinching, the fingers are foreshortened and lie over each
+    // other in the image, which then says little about the depth and the roll of the hand; the solve followed the model's noise there
+    // from image to image, so the virtual hand wandered while the real one was held still (headset 13/11: within 1.2 s of a still
+    // image the shown wrist moved 17 mm in depth and turned 12 degrees, medians). Replay lab 13/11, that recording + 3 others,
+    // gain 3: depth 17 -> 5 mm, rotation 12 -> 6 degrees; behind a real turn in the image (> 60 deg/s) 7.6 -> 7.9 degrees, behind
+    // a reach in depth 1.1 -> 1.3 cm, 3D error against both cameras unchanged; shown hand vs the model's points 0.004-0.007 palm
+    // lengths further (it no longer chases their noise). Holding the rotation always (TemporalRotWeight x3) wandered as little but
+    // was 12 degrees behind real turns; gain 5 was further from the points (0.01-0.016).
+    public static float StillHoldGain = 3f;
+    public static float StillMotionLow = 0.03f, StillMotionHigh = 0.08f;
+    public static bool StillHoldAngles = false;
+    // The hold only starts after the image has stood still for StillHoldAfterImages images and grows to full over the next
+    // StillHoldRampImages: right after a motion the solve is still catching up, and holding at once froze it short of the real pose
+    // (palm direction more than 60 degrees off against both cameras 8.0 -> 10.2 % of images).
+    public static int StillHoldAfterImages = 8, StillHoldRampImages = 8;
+    // ...and ends when the held pose fits the image this much worse (image error, palm lengths) than at its best during the hold.
+    public static float StillHoldErrorRise = 0.03f;
+    private int _stillImages;
+    private float _holdError = float.PositiveInfinity;
+    /// <summary>Mean distance the points the model is sure of moved since the previous solved image (palm lengths on the image), set
+    /// by ImageHandSolver before each Solve; huge = unknown.</summary>
+    public float ImageMotionMean = 1e9f;
+    private float _hold = 1f;
     public static float PinchWeight = 2f;            // fingertips further apart than PinchContactDistance while the image shows them together
     public static float PinchContactDistance = 0.016f;
     public static float PinchNearOnImage = 0.2f;     // distance between the two fingertips in the image / |wrist - index base|
@@ -61,12 +91,88 @@ public sealed class HandImageFit
     // ...unless the current answer fits really badly (image error above this): then any better interpretation is taken at once
     // (a real turn-over was otherwise followed 2 images late, recording 29/10 18:45 image 884).
     public static float ReseedAnyError = 0.15f;
+    // FAR switches while the image stands still. An interpretation that turns the wrist more than FarSwitchDegrees away from the
+    // answer continuing from the previous image (e.g. palm towards the camera instead of away from it) is, while the points the
+    // model is sure of have barely moved since the previous image (ImageMotion below FarSwitchMotion), only taken when its cost
+    // is below FarSwitchRatio of the current one in FarSwitchImages consecutive images. With the thumb lying along the index or
+    // half hidden, both readings fit the 9 points about equally and the lower one changed from image to image with the model's
+    // noise: the raw hand flipped 120-170 degrees and back while the hand was held still. While the points move (a real turn),
+    // the rules above decide alone, as before. FarSwitchRatio 1 = off.
+    // Replay lab 13/11 (17 recordings, 44 min, none of the benchmark recordings; with ImageHandSolver's unsure-thumb rule): raw
+    // wrist steps > 60 degrees between images 404 -> 182, of which back within 1 s 137 -> 15; shown steps > 25 degrees 12.2 -> 8.9
+    // a minute; shown hand vs the model's points unchanged (median 0.067 palm lengths); against both cameras (7 recordings, 803
+    // images) palm direction more than 60 degrees off 8.0 -> 8.0 %, 3D error 3.18 -> 3.15 cm. A cost ratio alone, also while the
+    // points move, flipped less still (137 -> 23) but left the hand turned the wrong way more often (8.0 -> 12.0 %): in a real
+    // turn the new reading is often only slightly better. FarSwitchMotion 0.1 / 0.2: back-flips 26 / 10, same accuracy.
+    public static float FarSwitchRatio = 0.5f;
+    public static float FarSwitchDegrees = 45f;
+    public static float FarSwitchMotion = 0.15f;
+    public static int FarSwitchImages = 3;
+    /// <summary>How far the points the model is sure of moved since the previous solved image (palm lengths on the image, largest
+    /// point), set by ImageHandSolver before each Solve; a huge value = unknown (no limit on far switches).</summary>
+    public float ImageMotion = 1e9f;
+    // The far interpretation waiting to be confirmed, and for how many consecutive images it has been clearly better
+    private bool _pendValid;
+    private int _pendCount;
+    private Vector3 _pendP, _farP;
+    private Quaternion _pendR, _farR;
+    private readonly float[] _pendA = new float[8], _farA = new float[8];
+    private float _farCost;
+    // DEPTH TWIN. One camera sees a hand leaning away from it and the same hand leaning towards it almost alike (fingers
+    // pointing at the face look as short as fingers pointing away). The seeds above start from the current answer, so once the
+    // solve sat in the wrong one of the two it never tried the other: headset 14/11, index and thumb pointing at the face, the
+    // virtual fingers pointed away for seconds while the twin cost 0.5-0.7 of the answer (every seed came back to the answer;
+    // 0.7 is also above SwitchRatio). TwinSwitchRatio 0 = this rule off, as before 14/11.
+    // Now the twin of the answer (TryTwin) is solved alongside, image after image, and takes over when its cost has been below
+    // TwinSwitchRatio of the answer's in TwinSwitchImages images (an image where it is not counts back two).
+    // Replay lab 14/11. That recording (new glove, 19:07), the stretch with the fingers held towards the face: shown index
+    // leaning more than 20 degrees AWAY in 22 -> 5 % of the images, towards 15 -> 33 %. Development recordings (17, old glove,
+    // none of the benchmark's): raw wrist steps > 60 degrees 182 -> 187, back within 1 s 17 -> 17, shown steps > 25 degrees
+    // 9.1 -> 9.2 a minute, shown hand vs the model's points and both-camera scores unchanged (palm more than 60 degrees off
+    // 8.3 %, 3D error 3.16 cm). Seven new-glove recordings: raw steps 38 -> 36. With both cameras as the truth, a twin that was
+    // really nearer the truth cost about the same as the answer and the answer's wrong twin 12 times more (medians), so a low
+    // ratio rarely points the wrong way; ratio 0.8 with 5 images switched sooner but flipped more (raw steps 182 -> 221).
+    // NOT solved by this: pinching with the hand upright in front of the face, where the answer leaning away is the only
+    // reading the 9 points allow with this hand model; that needs a two-camera recording of the new glove to check.
+    public static float TwinSwitchRatio = 0.7f;
+    public static int TwinSwitchImages = 8;
+    /// <summary>The twin only counts as another pose when its palm or index leans this much differently (degrees).</summary>
+    public static float TwinMinTilt = 25f;
+    /// <summary>Images to wait before building a new twin after the last one ran into the answer itself.</summary>
+    public static int TwinRetryImages = 3;
+    /// <summary>Finger starts tried when building a twin, besides the answer's own finger angles (each costs one more fit; 3 gave
+    /// the same results as 1 in the replay lab).</summary>
+    public static int TwinFingerSeeds = 1;
+    /// <summary>Replay lab: solve the twin and report it without ever switching to it.</summary>
+    public static bool TwinProbe = false;
+    /// <summary>Latest solve: the twin's cost / the answer's cost (both without the temporal penalty; 0 = no twin), the angle
+    /// between the two wrists, and how the palm and the index of each lean out of the image plane (degrees; + = away from the
+    /// camera).</summary>
+    public float TwinRatio { get; private set; }
+    public float TwinAngle { get; private set; }
+    public float PalmTilt { get; private set; }
+    public float IndexTilt { get; private set; }
+    public float TwinPalmTilt { get; private set; }
+    public float TwinIndexTilt { get; private set; }
+    /// <summary>How many times the twin took over.</summary>
+    public int TwinSwitches { get; private set; }
+    private bool _twinValid;
+    private int _twinCount, _twinWait;
+    private Vector3 _twinP;
+    private Quaternion _twinR;
+    private readonly float[] _twinA = new float[8], _twinSeed = new float[8], _swapA = new float[8];
+    private readonly Vector3[] _tiltPts = new Vector3[Points];
+    /// <summary>Replay lab: fits run so far (one per starting guess), to compare the computing cost of settings.</summary>
+    public static long RefineCalls;
     // Levenberg-Marquardt steps per starting guess (the replay lab lowers it to show the fit step by step).
     public static int MaxIterations = 15;
     /// <summary>Replay lab only (null on the headset): after each solve, every starting guess of that image refined 0..MaxIterations
     /// steps -> (guess label, step, the 9 fitted points in world space, wrist position, wrist rotation, the 8 finger angles).
     /// "A" = from the previous answer, "s,t" = finger seed, tilt seed.</summary>
     public static System.Action<string, int, Vector3[], Vector3, Quaternion, float[]> TraceGuesses;
+    /// <summary>Replay lab: the cost of the guess TraceGuesses is reporting (the previous answer's with the temporal penalty, the
+    /// seeds' without it, as in Solve).</summary>
+    public static float TraceCost;
     /// <summary>Replay lab only: while TraceGuesses refines the guess TraceRefineGuess all the way, every Levenberg-Marquardt attempt
     /// -> (this fit, step, attempt, the 14 knobs before, the 14 knobs tried, residuals before, cost before, cost tried, lambda).</summary>
     public static System.Action<HandImageFit, int, int, float[], float[], float[], float, float, float> TraceRefine;
@@ -198,6 +304,13 @@ public sealed class HandImageFit
     public int Switches { get; private set; }
     /// <summary>Number of images where every interpretation was tried again because the fit was bad (ReseedError).</summary>
     public int Reseeds { get; private set; }
+    /// <summary>Latest solve, for the replay lab: image error of the answer continuing from the previous image; the best FAR
+    /// interpretation tried (FarSwitchDegrees): its cost / the continuing answer's cost (0 = none tried) and its angle to it (degrees);
+    /// the angle the wrist turned by switching interpretation (0 = no switch).</summary>
+    public float WarmError { get; private set; }
+    public float FarRatio { get; private set; }
+    public float FarAngle { get; private set; }
+    public float SwitchAngle { get; private set; }
     /// <summary>Depth of the index base (camera view axis, m) in the result.</summary>
     public float Depth { get; private set; }
     /// <summary>0..1: how clearly the image shows a straight index finger (see StraightBendFull); scales the hidden bend penalty.</summary>
@@ -263,6 +376,9 @@ public sealed class HandImageFit
     public void Reset()
     {
         HasSolution = false;
+        _pendValid = false;
+        _twinValid = false;
+        _twinCount = _twinWait = 0;
     }
 
     /// <summary>Adds the same 9 points seen by a second camera to the NEXT Solve only (pose at capture time, rays in world space,
@@ -366,6 +482,11 @@ public sealed class HandImageFit
         _imgScale = depth / PalmLength;
 
         Quaternion rotGuess = HasSolution ? Rotation : FacingCamera();
+        WarmError = FarRatio = FarAngle = SwitchAngle = TwinRatio = TwinAngle = 0f;
+        _stillImages = warm && HasSolution && ImageMotionMean < StillMotionHigh ? _stillImages + 1 : 0;
+        float stillFor = Mathf.Clamp01((_stillImages - StillHoldAfterImages) / (float)Mathf.Max(StillHoldRampImages, 1));
+        _hold = StillHoldGain > 1f
+            ? Mathf.Lerp(1f + (StillHoldGain - 1f) * stillFor, 1f, Mathf.InverseLerp(StillMotionLow, StillMotionHigh, ImageMotionMean)) : 1f;
         float bestCost = float.PositiveInfinity;
         Vector3 bestP = Vector3.zero;
         Quaternion bestR = Quaternion.identity;
@@ -373,6 +494,21 @@ public sealed class HandImageFit
         if (warm)
         {
             bestCost = RefineFrom(Position, Rotation, Angles, out bestP, out bestR, _bestA);
+            // The held pose fits worse than when the hold began (the hand is creeping, each image by less than the model's
+            // noise): let go of the still-image hold before anything else, or the misfit grows until a different interpretation
+            // takes over in one jump (replay lab 13/11: a 103-degree jump after 2 s of creeping)
+            if (_hold > 1f)
+            {
+                float held = ImageErrorOf(bestP, bestR, _bestA);
+                _holdError = Mathf.Min(_holdError, held);
+                if (held > _holdError + StillHoldErrorRise)
+                {
+                    _hold = 1f;
+                    _stillImages = 0;
+                    bestCost = RefineFrom(Position, Rotation, Angles, out bestP, out bestR, _bestA);
+                }
+            }
+            if (_hold <= 1f) _holdError = float.PositiveInfinity;
             // Each image also tries one other interpretation (cycling finger seed x tilt seed): a 2D image often has two
             // similar-looking poses, and sometimes the other one is CLEARLY better. Fair comparison: both interpretations are solved
             // WITHOUT the temporal penalty (the current one continues from its own place) before comparing; with it the new
@@ -382,8 +518,13 @@ public sealed class HandImageFit
             _nextSeed = (_nextSeed + 1) % combos;
             _useTemporal = false;
             float warmStatic = RefineFrom(bestP, bestR, _bestA, out _, out _, _a8);
+            float warmStatic0 = warmStatic;
+            Quaternion warmR = bestR;
+            // Image standing still: far interpretations are set aside (FarAllowed) and judged after the loop
+            bool still = FarSwitchRatio < 1f && ImageMotion < FarSwitchMotion;
+            _farCost = float.PositiveInfinity;
             float cost = TrySeed(rotGuess, depth, c / TiltSeeds.Length, c % TiltSeeds.Length, out Vector3 p, out Quaternion r);
-            bool switched = cost < warmStatic * SwitchRatio;
+            bool switched = cost < warmStatic * SwitchRatio && FarAllowed(cost, p, r, warmR, warmStatic0, still);
             if (switched)
             {
                 bestCost = cost; bestP = p; bestR = r;
@@ -391,7 +532,9 @@ public sealed class HandImageFit
                 warmStatic = cost;
             }
             // Still a bad fit (e.g. the hand just turned over): try every interpretation in this image and keep the best
-            if (ImageErrorOf(bestP, bestR, _bestA) > ReseedError)
+            float errNow = ImageErrorOf(bestP, bestR, _bestA);
+            if (!switched) WarmError = errNow;
+            if (errNow > ReseedError)
             {
                 Reseeds++;
                 float bar = ImageErrorOf(bestP, bestR, _bestA) > ReseedAnyError ? warmStatic : warmStatic * ReseedRatio;
@@ -399,7 +542,7 @@ public sealed class HandImageFit
                     for (int t = 0; t < TiltSeeds.Length; t++)
                     {
                         cost = TrySeed(rotGuess, depth, s, t, out p, out r);
-                        if (cost < bar && cost < warmStatic)
+                        if (cost < bar && cost < warmStatic && FarAllowed(cost, p, r, warmR, warmStatic0, still))
                         {
                             warmStatic = cost;
                             bestCost = cost; bestP = p; bestR = r;
@@ -408,11 +551,54 @@ public sealed class HandImageFit
                         }
                     }
             }
-            if (switched) Switches++;
+            if (still)
+            {
+                // The far interpretation that was waiting: is it still there in this image?
+                if (_pendValid)
+                {
+                    cost = RefineFrom(_pendP, _pendR, _pendA, out p, out r, _a8);
+                    FarAllowed(cost, p, r, warmR, warmStatic0, true);
+                }
+                bool clear = _farCost < warmStatic && _farCost < warmStatic0 * FarSwitchRatio;
+                int count = !clear ? 0 : _pendValid && Quaternion.Angle(_farR, _pendR) <= FarSwitchDegrees ? _pendCount + 1 : 1;
+                if (clear && count >= FarSwitchImages)
+                {
+                    bestCost = _farCost; bestP = _farP; bestR = _farR;
+                    System.Array.Copy(_farA, _bestA, 8);
+                    switched = true;
+                    clear = false;
+                }
+                _pendValid = clear;
+                if (clear)
+                {
+                    _pendCount = count;
+                    _pendP = _farP; _pendR = _farR;
+                    System.Array.Copy(_farA, _pendA, 8);
+                }
+            }
+            else _pendValid = false;
+            if (switched)
+            {
+                Switches++;
+                SwitchAngle = Quaternion.Angle(bestR, warmR);
+            }
+            if (TwinSwitchRatio > 0f || TwinProbe)
+            {
+                Quaternion before = bestR;
+                if (TwinStep(warmStatic, ref bestCost, ref bestP, ref bestR))
+                {
+                    Switches++;
+                    TwinSwitches++;
+                    SwitchAngle = Quaternion.Angle(bestR, before);
+                }
+            }
             _useTemporal = true;
         }
         else
         {
+            _pendValid = false;
+            _twinValid = false;
+            _twinCount = _twinWait = 0;
             for (int s = 0; s < FingerSeeds.GetLength(0); s++)
                 for (int t = 0; t < TiltSeeds.Length; t++)
                 {
@@ -437,6 +623,121 @@ public sealed class HandImageFit
         return true;
     }
 
+    /// <summary>The DEPTH TWIN of a pose: the same hand tilted the other way (what leans away from the camera leans towards it),
+    /// refined on this image without the temporal penalty. One camera sees a flat hand and its twin almost alike. Returns the
+    /// twin's cost; its angles are left in _twinA.</summary>
+    private float TryTwin(Vector3 p, Quaternion r, float[] a, out Vector3 tp, out Quaternion tr)
+    {
+        Vector3 mid = p + r * (_indexRootL * 0.5f);
+        Vector3 ray = (mid - _camPos).normalized;
+        Vector3 nL = Vector3.Cross(_indexRootL, _hasKnuckleJoints ? _knuckleL[Knuckles - 1] : _thumbRootL);
+        Vector3 n = (r * nL).normalized;
+        // Mirror in depth, then mirror in the palm's own plane: together a proper rotation (a flat hand looks the same)
+        Vector3 z = TwinAxis(r * Vector3.forward, n, ray), y = TwinAxis(r * Vector3.up, n, ray);
+        Quaternion rt = Quaternion.LookRotation(z, y);
+        Vector3 p0 = mid - rt * (_indexRootL * 0.5f);
+        float best = float.PositiveInfinity;
+        tp = p0; tr = rt;
+        System.Array.Copy(a, _twinSeed, 8);
+        // Finger starts: the answer's own angles, then TwinFingerSeeds of the seeds (half closed first)
+        for (int s = -1; s < Mathf.Min(TwinFingerSeeds, FingerSeeds.GetLength(0)); s++)
+        {
+            int seed = (s + 1) % FingerSeeds.GetLength(0);
+            if (s >= 0) for (int k = 0; k < 8; k++) _twinSeed[k] = FingerSeeds[seed, k];
+            float cost = RefineFrom(p0, rt, _twinSeed, out Vector3 q, out Quaternion qr, _a8);
+            if (cost >= best) continue;
+            best = cost; tp = q; tr = qr;
+            System.Array.Copy(_a8, _twinA, 8);
+        }
+        return best;
+    }
+
+    /// <summary>Keeps the answer's depth twin solved on this image (static cost, like the answer's answerCost) and counts how long
+    /// it has been clearly cheaper. True = the twin took over: best* now hold it and the old answer became the twin.</summary>
+    private bool TwinStep(float answerCost, ref float bestCost, ref Vector3 bestP, ref Quaternion bestR)
+    {
+        float cost;
+        Vector3 tp;
+        Quaternion tr;
+        if (_twinValid)
+        {
+            cost = RefineFrom(_twinP, _twinR, _twinA, out tp, out tr, _a8);
+            System.Array.Copy(_a8, _twinA, 8);
+        }
+        else
+        {
+            if (_twinWait > 0) { _twinWait--; return false; }
+            cost = TryTwin(bestP, bestR, _bestA, out tp, out tr);
+        }
+        Tilts(tp, tr, _twinA, out float tPalm, out float tIndex);
+        Tilts(bestP, bestR, _bestA, out float palm, out float index);
+        PalmTilt = palm; IndexTilt = index;
+        if (Mathf.Max(Mathf.Abs(tPalm - palm), Mathf.Abs(tIndex - index)) < TwinMinTilt)
+        {
+            // The twin slid into the answer itself: nothing to compare; build a new one in a few images
+            _twinValid = false;
+            _twinCount = Mathf.Max(0, _twinCount - 2);
+            _twinWait = TwinRetryImages;
+            return false;
+        }
+        _twinValid = true;
+        _twinP = tp; _twinR = tr;
+        TwinRatio = cost / Mathf.Max(answerCost, 1e-9f);
+        TwinAngle = Quaternion.Angle(tr, bestR);
+        TwinPalmTilt = tPalm; TwinIndexTilt = tIndex;
+        if (TwinSwitchRatio <= 0f) return false;
+        _twinCount = TwinRatio < TwinSwitchRatio ? _twinCount + 1 : Mathf.Max(0, _twinCount - 2);
+        if (_twinCount < TwinSwitchImages) return false;
+        _twinCount = 0;
+        _twinP = bestP; _twinR = bestR;
+        System.Array.Copy(_bestA, _swapA, 8);
+        System.Array.Copy(_twinA, _bestA, 8);
+        System.Array.Copy(_swapA, _twinA, 8);
+        bestP = tp; bestR = tr; bestCost = cost;
+        return true;
+    }
+
+    private static Vector3 TwinAxis(Vector3 v, Vector3 n, Vector3 ray)
+    {
+        v -= 2f * Vector3.Dot(v, n) * n;
+        return v - 2f * Vector3.Dot(v, ray) * ray;
+    }
+
+    /// <summary>How far the palm (wrist -> index base) and the index finger (base -> tip) of a pose lean out of the image plane
+    /// (degrees; + = pointing away from the camera, - = towards it).</summary>
+    private void Tilts(Vector3 p, Quaternion r, float[] a, out float palm, out float index)
+    {
+        ComputePoints(p, r, a, _tiltPts);
+        palm = TiltOf(_joint[0], _joint[5]);
+        index = TiltOf(_joint[5], _joint[8]);
+    }
+
+    private float TiltOf(Vector3 from, Vector3 to)
+    {
+        Vector3 v = to - from;
+        if (v.sqrMagnitude < 1e-10f) return 0f;
+        Vector3 ray = ((from + to) * 0.5f - _camPos).normalized;
+        return Mathf.Asin(Mathf.Clamp(Vector3.Dot(v.normalized, ray), -1f, 1f)) * Mathf.Rad2Deg;
+    }
+
+    /// <summary>May the interpretation (cost, p, r; its angles in _a8) replace the answer continuing from the previous image
+    /// (warmR, static cost warmCost) now? A far one while the image stands still (still): no -- the best one is kept in _far* and
+    /// judged after all guesses (see FarSwitchRatio). Also notes the best far one for the replay lab.</summary>
+    private bool FarAllowed(float cost, Vector3 p, Quaternion r, Quaternion warmR, float warmCost, bool still)
+    {
+        float angle = Quaternion.Angle(r, warmR);
+        if (angle <= FarSwitchDegrees) return true;
+        float ratio = cost / Mathf.Max(warmCost, 1e-9f);
+        if (FarRatio <= 0f || ratio < FarRatio) { FarRatio = ratio; FarAngle = angle; }
+        if (!still) return true;
+        if (cost < _farCost)
+        {
+            _farCost = cost; _farP = p; _farR = r;
+            System.Array.Copy(_a8, _farA, 8);
+        }
+        return false;
+    }
+
     /// <summary>Replay lab: re-runs every starting guess of this image with 0, 1, 2 ... MaxIterations refinement steps (the result above
     /// is already stored; this only reports). The guess from the previous answer keeps the temporal penalty, the seeds go without it,
     /// as in Solve.</summary>
@@ -451,7 +752,7 @@ public sealed class HandImageFit
             if (warm)
             {
                 _useTemporal = true;
-                RefineFrom(_prevP, _prevR, _prevA, out Vector3 p, out Quaternion r, _a8);
+                TraceCost = RefineFrom(_prevP, _prevR, _prevA, out Vector3 p, out Quaternion r, _a8);
                 ComputePoints(p, r, _a8, pts);
                 TraceGuesses("A", k, pts, p, r, _a8);
             }
@@ -460,7 +761,7 @@ public sealed class HandImageFit
                 for (int t = 0; t < TiltSeeds.Length; t++)
                 {
                     _traceRefine = TraceRefine != null && k == steps && s + "," + t == TraceRefineGuess;
-                    TrySeed(rotGuess, depth, s, t, out Vector3 p, out Quaternion r);
+                    TraceCost = TrySeed(rotGuess, depth, s, t, out Vector3 p, out Quaternion r);
                     _traceRefine = false;
                     ComputePoints(p, r, _a8, pts);
                     TraceGuesses(s + "," + t, k, pts, p, r, _a8);
@@ -680,11 +981,16 @@ public sealed class HandImageFit
         Vector3 v;
         if (_useTemporal)
         {
-            v = (p - _prevP) * (TemporalPosWeight / PalmLength);
+            // Change from the previous image, split into along the camera ray (depth) and across it
+            v = p - _prevP;
+            Vector3 ray = (_prevP - _camPos).normalized;
+            float along = Vector3.Dot(v, ray);
+            v = ((v - along * ray) * TemporalPosWeight + ray * (along * TemporalDepthWeight * _hold)) / PalmLength;
             r[k++] = v.x; r[k++] = v.y; r[k++] = v.z;
-            v = RotVec(rot * Quaternion.Inverse(_prevR)) * TemporalRotWeight;
+            v = RotVec(rot * Quaternion.Inverse(_prevR)) * (TemporalRotWeight * _hold);
             r[k++] = v.x; r[k++] = v.y; r[k++] = v.z;
-            for (int a = 0; a < 8; a++) r[k++] = TemporalAngleWeight * (x[6 + a] - _prevA[a]);
+            float wa = TemporalAngleWeight * (StillHoldAngles ? _hold : 1f);
+            for (int a = 0; a < 8; a++) r[k++] = wa * (x[6 + a] - _prevA[a]);
         }
         else
         {
@@ -769,6 +1075,7 @@ public sealed class HandImageFit
     // Levenberg-Marquardt with finite-difference derivatives (14 unknowns)
     private float Refine(float[] x)
     {
+        RefineCalls++;
         float cost = Evaluate(x, _r);
         float lambda = 1e-2f;
         for (int iter = 0; iter < MaxIterations; iter++)

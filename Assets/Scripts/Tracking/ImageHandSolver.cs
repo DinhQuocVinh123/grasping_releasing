@@ -133,6 +133,17 @@ public sealed class ImageHandSolver : MonoBehaviour
     [Tooltip("With a finger hidden or pointing, the image is also accepted when the 3 palm points alone have at least this mean " +
              "confidence (31/10 15:17: glove in view 94% >= 0.5, no glove in view 0%).")]
     [SerializeField] private float _palmConfidenceWhenHidden = 0.5f;
+    [Header("Unsure thumb (half hidden: the model guesses and its guesses jump around)")]
+    [Tooltip("Thumb points with a mean confidence below this are UNSURE: they may not jump. Hand held still with the thumb half hidden " +
+             "behind it (recordings 30/10 12:32, 29/10 10:32): the model's thumb points hopped between two places from one image to the " +
+             "next (confidence 0.3-0.5, wrist and index points still) and the solver turned the whole hand over to follow them. 0 = off.")]
+    [SerializeField] private float _unsureThumbConfidence = 0.5f;
+    [Tooltip("...jump = a thumb point further than this (palm lengths, in the frame of the wrist -> index base line, so moving or " +
+             "turning the hand in the image does not count) from where the thumb was last accepted. The thumb points (base included) " +
+             "then leave the solve and the thumb keeps its pose, as when hidden.")]
+    [SerializeField] private float _unsureThumbJump = 0.3f;
+    [Tooltip("...until the unsure points have stayed in their new place this long (s): the thumb really moved there.")]
+    [SerializeField] private float _unsureThumbConfirmSeconds = 0.35f;
 
     [Tooltip("When the solver switches to a different interpretation (e.g. the hand turned over), glide to the new pose over this time (s).")]
     [SerializeField] private float _switchSeconds = 0.2f;
@@ -300,6 +311,16 @@ public sealed class ImageHandSolver : MonoBehaviour
     public float Pinch => _fit != null ? _fit.Pinch : 0f;
     public int Switches => _fit != null ? _fit.Switches : 0;
     public int Reseeds => _fit != null ? _fit.Reseeds : 0;
+    /// <summary>Latest solve (see HandImageFit): fit error of the answer continuing from the previous image, the best far
+    /// interpretation's cost ratio and angle, and the angle turned by switching interpretation.</summary>
+    public float WarmError => _fit != null ? _fit.WarmError : 0f;
+    public float FarRatio => _fit != null ? _fit.FarRatio : 0f;
+    public float FarAngle => _fit != null ? _fit.FarAngle : 0f;
+    public float SwitchAngle => _fit != null ? _fit.SwitchAngle : 0f;
+    public float ImageMotion => _fit != null ? _fit.ImageMotion : 0f;
+    public float ImageMotionMean => _fit != null ? _fit.ImageMotionMean : 0f;
+    /// <summary>The image fit itself, for the replay lab's diagnostics.</summary>
+    public HandImageFit Fit => _fit;
     public float SolveMs { get; private set; }
     /// <summary>Trust of the latest solve (0..1) for the wrist rotation.</summary>
     public float LastTrust { get; private set; } = 1f;
@@ -349,6 +370,8 @@ public sealed class ImageHandSolver : MonoBehaviour
     public bool ThumbHidden { get; private set; }
     public bool IndexHidden { get; private set; }
     public bool IndexPointing { get; private set; }
+    /// <summary>Latest image: the thumb points were unsure and had jumped (points dropped, pose held; see _unsureThumbConfidence).</summary>
+    public bool ThumbUnsure { get; private set; }
 
 
     /// <summary>Latest solve, for GloveFitDebugView: camera pose at capture, ray direction + weight of each of the
@@ -410,6 +433,7 @@ public sealed class ImageHandSolver : MonoBehaviour
         // index.SetLengthScale(_indexLength);
         HandImageFit.WristPointLocal = new Vector3(0f, 0f, -_wristPointDown);
         _initWristScale = Mathf.Max(wrist.lossyScale.x, 1e-4f);
+        
         _gloveVisual = receiver.GetComponent<Oculus.Interaction.HandVisual>();
 
         var list = new System.Collections.Generic.List<Transform>();
@@ -781,16 +805,20 @@ public sealed class ImageHandSolver : MonoBehaviour
         // under 0.5, every image was dropped, the hand stopped and the Quest hand took over although the palm was seen fine)
         ThumbHidden = FingerHidden(1, 4);
         IndexHidden = FingerHidden(5, 8);
-        IndexPointing = !IndexHidden && IndexPointsAlongRay(IndexPointing, !ThumbHidden);
+        ThumbUnsure = ThumbJumpedUnsure(now, ThumbHidden, out bool baseJumped);
+        bool thumbOut = ThumbHidden || ThumbUnsure;
+        IndexPointing = !IndexHidden && IndexPointsAlongRay(IndexPointing, !thumbOut);
         int counted = 0;
         float meanConf = 0f;
         for (int i = 0; i < N; i++)
         {
-            bool drop = (ThumbHidden && i >= 2 && i <= 4) || (IndexHidden && i >= 6) || (IndexPointing && (i == 6 || i == 7));
+            bool drop = (thumbOut && i >= 2 && i <= 4) || (baseJumped && i == 1) || (IndexHidden && i >= 6) ||
+                        (IndexPointing && (i == 6 || i == 7));
             if (drop)
             {
                 _w[i] = 0f;
-                if (!IndexPointing || i < 6) _confIn[i] = 0f; // pointing: the confidences still rate the index (tip) seen
+                // pointing: the confidences still rate the index (tip) seen; thumb base: it still rates the palm seen
+                if (i != 1 && (!IndexPointing || i < 6)) _confIn[i] = 0f;
                 if (!_rejectEdgePoints || InFrame(_uv[i])) inFrame--;
                 continue;
             }
@@ -798,7 +826,7 @@ public sealed class ImageHandSolver : MonoBehaviour
             counted++;
         }
         meanConf /= Mathf.Max(counted, 1);
-        bool partial = ThumbHidden || IndexHidden || IndexPointing;
+        bool partial = thumbOut || IndexHidden || IndexPointing;
         bool glove = meanConf >= _minMeanConfidence ||
                      (partial && (_conf[0] + _conf[1] + _conf[5]) / 3f >= _palmConfidenceWhenHidden);
         int minIn = partial && palmIn == 3 ? Mathf.Min(_minInFramePoints, 3) : _minInFramePoints;
@@ -808,7 +836,7 @@ public sealed class ImageHandSolver : MonoBehaviour
             WristTrust = ThumbTrust = IndexTrust = 0f;
             return false;
         }
-        _thumbFrozen = (_rejectEdgePoints && thumbIn < _minFingerPoints) || ThumbHidden;
+        _thumbFrozen = (_rejectEdgePoints && thumbIn < _minFingerPoints) || thumbOut;
         _indexFrozen = (_rejectEdgePoints && indexIn < _minFingerPoints) || IndexHidden;
 
         // Hand depth from the Quest AT CAPTURE TIME (hand centre = middle finger base), averaged over time
@@ -842,6 +870,7 @@ public sealed class ImageHandSolver : MonoBehaviour
             _fit.SetSecondView(_cam2.position, _cam2.rotation, _dirs2, _w2);
             _hasView2 = false;
         }
+        _fit.ImageMotion = SurePointMotion(now);
         var sw = System.Diagnostics.Stopwatch.StartNew();
         bool ok = _fit.Solve(cam.position, cam.rotation, _dirs, _w, _hasDepthPrior ? _depthPrior : 0f, warm);
         SolveMs = (float)sw.Elapsed.TotalMilliseconds;
@@ -880,6 +909,101 @@ public sealed class ImageHandSolver : MonoBehaviour
         if (palm < 1e-4f || _hiddenFingerImageLength <= 0f) return false;
         for (int i = first; i < last; i++) len += Vector2.Distance(_uv[i], _uv[i + 1]);
         return len > _hiddenFingerImageLength * palm;
+    }
+
+    // Rays of the points the model was sure of in the previous solved image (SurePointMotion)
+    private readonly Vector3[] _prevDirs = new Vector3[N];
+    private readonly bool[] _prevSure = new bool[N];
+    private float _prevDirsTime = -999f;
+
+    /// <summary>How far the points the model is sure of (used in this solve, confidence at least _unsureThumbConfidence) moved since
+    /// the previous solved image: largest angle between a point's two rays over the angle between the wrist and index base rays
+    /// (= palm lengths on the image; world rays, so turning the head does not count). Huge = unknown (no recent image, or fewer
+    /// than two such points). For HandImageFit.ImageMotion: a still image gives no reason to turn the hand over. Also sets
+    /// HandImageFit.ImageMotionMean (the mean over those points; see HandImageFit.StillHoldGain).</summary>
+    private float SurePointMotion(float now)
+    {
+        float palm = Vector3.Angle(_dirs[0], _dirs[5]);
+        float sureFrom = _unsureThumbConfidence > 0f ? _unsureThumbConfidence : 0.5f;
+        bool recent = now - _prevDirsTime <= _warmSeconds;
+        float motion = 0f, sum = 0f;
+        int common = 0;
+        for (int i = 0; i < N; i++)
+        {
+            bool sure = _w[i] > 0f && _conf[i] >= sureFrom;
+            if (sure && _prevSure[i] && recent && palm > 1e-3f)
+            {
+                float moved = Vector3.Angle(_dirs[i], _prevDirs[i]) / palm;
+                motion = Mathf.Max(motion, moved);
+                sum += moved;
+                common++;
+            }
+            _prevSure[i] = sure;
+            _prevDirs[i] = _dirs[i];
+        }
+        _prevDirsTime = now;
+        _fit.ImageMotionMean = common >= 2 ? sum / common : 1e9f;
+        return common >= 2 ? motion : 1e9f;
+    }
+
+    // Where the thumb points (1-4) were last accepted, and the unsure reading waiting to be confirmed, in the palm frame
+    private readonly Vector2[] _thumbRef = new Vector2[4], _thumbWait = new Vector2[4], _thumbNow = new Vector2[4];
+    private bool _hasThumbRef, _hasThumbWait;
+    private float _thumbWaitSince, _thumbWaitTime;
+
+    /// <summary>Unsure thumb points that jumped (see _unsureThumbConfidence): true = leave them out of this solve.
+    /// baseJumped = the thumb base (point 1) is one of them: it leaves the solve too, also when the thumb is already hidden.</summary>
+    private bool ThumbJumpedUnsure(float now, bool hidden, out bool baseJumped)
+    {
+        baseJumped = false;
+        if (_unsureThumbConfidence <= 0f || _unsureThumbJump <= 0f) return false;
+        // Palm frame: origin = wrist point, x along wrist -> index base, unit = that length
+        Vector2 a = _uv[5] - _uv[0];
+        float len = a.magnitude;
+        if (len < 1e-4f) return false;
+        Vector2 ex = a / len, ey = new Vector2(-ex.y, ex.x);
+        float conf = 0f;
+        for (int k = 0; k < 4; k++)
+        {
+            Vector2 d = _uv[1 + k] - _uv[0];
+            _thumbNow[k] = new Vector2(Vector2.Dot(d, ex), Vector2.Dot(d, ey)) / len;
+            conf += _conf[1 + k];
+        }
+        conf *= 0.25f;
+        // Nothing to compare with after the hand was lost: start again from this image
+        if (!_hasFilter || now - _lastSeenTime > _holdSeconds) _hasThumbRef = _hasThumbWait = false;
+        if (hidden)
+        {
+            // Hidden thumb: only its base point is still used, and it may not jump either
+            baseJumped = _hasThumbRef && _conf[1] < _unsureThumbConfidence &&
+                         Vector2.Distance(_thumbNow[0], _thumbRef[0]) > _unsureThumbJump;
+            _hasThumbWait = false;
+            return false;
+        }
+        bool accept = conf >= _unsureThumbConfidence || !_hasThumbRef || ThumbDistance(_thumbNow, _thumbRef) <= _unsureThumbJump;
+        if (!accept)
+        {
+            // Unsure and away from the last accepted place: wait until consecutive readings agree for long enough
+            if (!_hasThumbWait || now - _thumbWaitTime > 0.5f || ThumbDistance(_thumbNow, _thumbWait) > _unsureThumbJump)
+                _thumbWaitSince = now;
+            System.Array.Copy(_thumbNow, _thumbWait, 4);
+            _thumbWaitTime = now;
+            _hasThumbWait = true;
+            accept = now - _thumbWaitSince >= _unsureThumbConfirmSeconds;
+        }
+        if (!accept) { baseJumped = true; return true; }
+        System.Array.Copy(_thumbNow, _thumbRef, 4);
+        _hasThumbRef = true;
+        _hasThumbWait = false;
+        return false;
+    }
+
+    /// <summary>Largest distance between the same thumb point in two readings (palm lengths).</summary>
+    private static float ThumbDistance(Vector2[] p, Vector2[] q)
+    {
+        float d = 0f;
+        for (int k = 0; k < 4; k++) d = Mathf.Max(d, Vector2.Distance(p[k], q[k]));
+        return d;
     }
 
     /// <summary>Index pointing along the camera ray: its outer points collapsed onto the fingertip ring (tip seen). Once on, stays on

@@ -2492,6 +2492,9 @@ MonoBehaviour:
   _pointingTipPart: 0.2
   _pointingPinchGap: 0.35
   _palmConfidenceWhenHidden: 0.5
+  _unsureThumbConfidence: 0.5
+  _unsureThumbJump: 0.3
+  _unsureThumbConfirmSeconds: 0.35
   _switchSeconds: 0.2
   _holdSeconds: 1
   _blendSeconds: 0.3
@@ -2525,11 +2528,11 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::GloveForceEsp32Output
   _haptics: {fileID: 807227420}
   _solver: {fileID: 807227424}
-  _thumbBoardIp: 
-  _indexBoardIp: 
+  _thumbBoardIp: 10.42.0.166
+  _indexBoardIp: 10.42.0.166
   _maxSendRateHz: 0
   _flipThumb: 0
-  _flipIndex: 0
+  _flipIndex: 1
   _mirrorThumbU: 0
   _mirrorIndexU: 0
   _thumbDorsal: 1

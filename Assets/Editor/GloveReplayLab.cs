@@ -50,37 +50,46 @@ public static class GloveReplayLab
     {
         string recs = Arg("-labRec", null), outRoot = Arg("-labOut", null), sets = Arg("-labSets", "base");
         int every = int.Parse(Arg("-labEvery", "5")), from = int.Parse(Arg("-labFrom", "1")), to = int.Parse(Arg("-labTo", "999999"));
-        var report = new StringBuilder();
         bool failed = false;
-        if (recs == null || outRoot == null) report.Append("thieu -labRec / -labOut");
-        else
+        string report = recs == null || outRoot == null ? "thieu -labRec / -labOut" : RunSets(recs, outRoot, sets, every, from, to, out failed);
+        Debug.Log("[GloveReplayLab]\n" + report);
+        if (Application.isBatchMode) EditorApplication.Exit(failed ? 1 : 0);
+    }
+
+    /// <summary>The same runs from inside an open Editor (not in Play mode; the scene must be saved: it is reopened before every
+    /// run and once more at the end, which drops the poses the replay left on the hand). Returns the report.</summary>
+    public static string RunSets(string recs, string outRoot, string sets, int every, int from, int to, out bool failed)
+    {
+        var report = new StringBuilder();
+        failed = false;
+        SaveDefaults();
+        foreach (string set in sets.Split('|'))
         {
-            SaveDefaults();
-            foreach (string set in sets.Split('|'))
+            string name = set.Split(':')[0];
+            string assignments = set.Contains(":") ? set.Substring(set.IndexOf(':') + 1) : "";
+            foreach (string rec in recs.Split(';'))
             {
-                string name = set.Split(':')[0];
-                string assignments = set.Contains(":") ? set.Substring(set.IndexOf(':') + 1) : "";
-                foreach (string rec in recs.Split(';'))
+                string dir = Directory.Exists(rec) ? rec : Path.Combine(RecordingsRoot, rec);
+                try
                 {
-                    string dir = Directory.Exists(rec) ? rec : Path.Combine(RecordingsRoot, rec);
-                    try
-                    {
-                        EditorSceneManager.OpenScene("Assets/Scenes/SampleScene.unity"); // fresh component state per run
-                        RestoreDefaults();
-                        Apply(assignments);
-                        string outDir = Path.Combine(outRoot, name, Path.GetFileName(dir));
-                        report.Append(name).Append(" | ").Append(Replay(dir, outDir, every, from, to)).Append('\n');
-                    }
-                    catch (System.Exception e)
-                    {
-                        report.Append("LOI ").Append(name).Append(' ').Append(rec).Append(": ").Append(e).Append('\n');
-                        failed = true;
-                    }
+                    EditorSceneManager.OpenScene("Assets/Scenes/SampleScene.unity"); // fresh component state per run
+                    RestoreDefaults();
+                    Apply(assignments);
+                    string outDir = Path.Combine(outRoot, name, Path.GetFileName(dir));
+                    report.Append(name).Append(" | ").Append(Replay(dir, outDir, every, from, to)).Append('\n');
+                }
+                catch (System.Exception e)
+                {
+                    report.Append("LOI ").Append(name).Append(' ').Append(rec).Append(": ").Append(e).Append('\n');
+                    failed = true;
                 }
             }
         }
-        Debug.Log("[GloveReplayLab]\n" + report);
-        if (Application.isBatchMode) EditorApplication.Exit(failed ? 1 : 0);
+        RestoreDefaults();
+        if (!Application.isBatchMode) EditorSceneManager.OpenScene("Assets/Scenes/SampleScene.unity");
+        Directory.CreateDirectory(outRoot);
+        File.WriteAllText(Path.Combine(outRoot, "report.txt"), report.ToString());
+        return report.ToString();
     }
 
     public static string RecordingsRoot = "D:/untitled folder 2/VR/recordings";
@@ -309,6 +318,8 @@ public static class GloveReplayLab
         for (int i = 0; i < 9; i++) sb.Append($",sx{i},sy{i},sz{i}");
         sb.Append(",fscale,tipgap_raw_mm,tipgap_mm,tip_open,thumb_hidden,index_hidden,index_pointing");
         for (int i = 0; i < 9; i++) sb.Append($",bx{i},by{i},bz{i}");
+        sb.Append(",thumb_unsure,warm_err,far_ratio,far_angle,switch_angle,motion,motion_mean");
+        sb.Append(",twin_ratio,twin_angle,palm_tilt,index_tilt,twin_palm_tilt,twin_index_tilt,cost");
         sb.Append('\n');
 
         Matrix4x4[] bindposes = null; BoneWeight[] weights = null; Vector3[] restVerts = null, skinned = null;
@@ -343,6 +354,8 @@ public static class GloveReplayLab
         var disp = new StringBuilder("t,frame,shown,qx,qy,qz,qw,rqx,rqy,rqz,rqw\n"); // every rendered frame: shown + raw wrist rotation
         var trace = new StringBuilder("frame,guess,step,err"); // TraceFrom..TraceTo: every starting guess, step by step
         for (int i = 0; i < 9; i++) trace.Append($",u{i},v{i}");
+        trace.Append(",cost");
+        for (int i = 0; i < 9; i++) trace.Append($",x{i},y{i},z{i}"); // the guess's 9 points in the camera frame (m)
         trace.Append('\n');
         var refine = new StringBuilder("step,attempt,lambda,cost,tried_cost,img_cost,img2_cost,depth,temporal,hyper,pose,hidden,knuckle,pinch");
         for (int q = 0; q < 14; q++) refine.Append($",x{q}");
@@ -412,6 +425,10 @@ public static class GloveReplayLab
                          .Append(',').Append(PixelError(f, px).ToString("F4", inv));
                     for (int i = 0; i < 9; i++)
                         trace.Append(',').Append(px[i].x.ToString("F1", inv)).Append(',').Append(px[i].y.ToString("F1", inv));
+                    trace.Append(',').Append(HandImageFit.TraceCost.ToString("G5", inv));
+                    for (int i = 0; i < 9; i++)
+                        trace.Append(',').Append(pts[i].x.ToString("F4", inv)).Append(',').Append(pts[i].y.ToString("F4", inv))
+                             .Append(',').Append(pts[i].z.ToString("F4", inv));
                     trace.Append('\n');
                 } : (System.Action<string, int, Vector3[], Vector3, Quaternion, float[]>)null;
                 // Image TraceFrom: one guess (HandImageFit.TraceRefineGuess) refined by hand -> refine.csv (every attempt: knobs,
@@ -514,6 +531,13 @@ public static class GloveReplayLab
             for (int i = 0; i < 9; i++)
                 sb.Append(',').Append(hasBones ? bones[i].x.ToString("F4", inv) : "").Append(',').Append(hasBones ? bones[i].y.ToString("F4", inv) : "")
                   .Append(',').Append(hasBones ? bones[i].z.ToString("F4", inv) : "");
+            sb.Append(',').Append(f.Found && rig.Solver.ThumbUnsure ? 1 : 0);
+            foreach (float v in new[] { rig.Solver.WarmError, rig.Solver.FarRatio, rig.Solver.FarAngle, rig.Solver.SwitchAngle, Mathf.Min(rig.Solver.ImageMotion, 99f), Mathf.Min(rig.Solver.ImageMotionMean, 99f) })
+                sb.Append(',').Append((ok ? v : 0f).ToString("F3", inv));
+            var fit = rig.Solver.Fit;
+            foreach (float v in new[] { fit.TwinRatio, fit.TwinAngle, fit.PalmTilt, fit.IndexTilt, fit.TwinPalmTilt, fit.TwinIndexTilt })
+                sb.Append(',').Append((ok ? v : 0f).ToString("F3", inv));
+            sb.Append(',').Append((ok ? fit.LastCost : 0f).ToString("G5", inv));
             sb.Append('\n');
             if (se >= 0f) shownErrs.Add(se);
 

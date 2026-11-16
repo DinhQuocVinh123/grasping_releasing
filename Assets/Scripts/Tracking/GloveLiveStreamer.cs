@@ -58,6 +58,13 @@ public class GloveLiveStreamer : MonoBehaviour
              "Needs a run_glove_quest_stream.py that scales the image back up, and _sendHandHint on.")]
     [SerializeField, Range(1, 4)] private int _downscale = 2;
 
+    [Header("Second camera (measurement recordings only, normally OFF)")]
+    [Tooltip("The headset has two passthrough cameras 6.4 cm apart. With BOTH images the PC can triangulate where the glove really " +
+             "is in 3D (the 'two-camera truth' the replay lab scores against). Costs twice the readback, JPEG and Wi-Fi, so it is " +
+             "only switched on while the PC asks for it: run_glove_quest_stream.py --stereo adds \"GLOVE_OPTIONS|stereo=1\" to its " +
+             "beacon, and the headset goes back to one camera 5 s after the last such beacon. Needs auto-discovery ON.\n\n" +
+             "ON here = always send both cameras, whatever the PC says (for networks without the beacon).")]
+    [SerializeField] private bool _alwaysSendSecondCamera = false;
 
     [Header("Debug")]
     [Tooltip("If the image arrives upside down on the PC, flip this value.")]
@@ -110,7 +117,7 @@ public class GloveLiveStreamer : MonoBehaviour
     private sealed class FrameSlot
     {
         public Color32[] Pixels;
-        public readonly byte[] Header = new byte[24];
+        public readonly byte[] Header = new byte[StereoHeaderLength];
         public int HeaderLength, Width, Height, FrameId;
         public int Downscale = 1; // downscale factor written in the packet header (byte 21)
     }
@@ -118,6 +125,18 @@ public class GloveLiveStreamer : MonoBehaviour
     private volatile FrameSlot _workerSlot;   // slot the worker is encoding / sending
     private FrameSlot _queuedSlot;            // slot with an image, waiting for the worker to be free
     private float _mainThreadMs, _encodeMs, _sendMs; // time of each step (shown in the status)
+
+    // --- Second camera (see _alwaysSendSecondCamera) --------------------------------
+    // Both images are sent as ONE picture, left camera | right camera side by side, behind a 36-byte "GLV2" header, so they
+    // stay paired and go through the same downscale / JPEG / send path. The PC cuts the picture in two.
+    private const int StereoHeaderLength = 36;
+    private PassthroughCameraAccess _secondCamera; // created the first time it is asked for, switched off when not wanted
+    private float _stereoUntil = -999f;            // the PC's beacon asked for both cameras until this time (unscaled)
+    private bool _stereoLogged;
+    private FrameSlot _stereoSlot;                 // slot the two halves of the image in flight are copied into
+    private int _stereoParts;                      // bit 0 = left half is in, bit 1 = right half is in
+    /// <summary>True while both cameras are being sent.</summary>
+    public bool SendingSecondCamera { get; private set; }
 
     // --- Frame id + camera pose at capture time -----------------------------------
     // Python echoes the "fid" (frame id) in its result, so FingerUDPReceiver can look up the camera pose AT THE MOMENT that
@@ -292,6 +311,72 @@ public class GloveLiveStreamer : MonoBehaviour
         _header[22] = _header[23] = 0;
     }
 
+    /// <summary>The 36-byte header of a two-camera picture (big-endian, matching run_glove_quest_stream.py): the 24 bytes of
+    /// BuildHeader with the magic "GLV2" | byte 22 = which half is the MAIN camera, the one all hints and results refer to
+    /// (1 = right half, 2 = left half) | bytes 24-27 float32 = how many ms the second camera's image was exposed after the main
+    /// one (0 = same instant; a moving hand is triangulated wrong when this is large) | 8 spare bytes.</summary>
+    private byte[] BuildStereoHeader(float secondMinusMainMs)
+    {
+        var h = new byte[StereoHeaderLength];
+        Array.Copy(_header, h, 24);
+        h[3] = (byte)'2';
+        h[22] = (byte)(_passthroughCamera.CameraPosition == PassthroughCameraAccess.CameraPositionType.Right ? 1 : 2);
+        WriteBigEndian(h, 24, BitConverter.ToUInt32(BitConverter.GetBytes(secondMinusMainMs), 0));
+        return h;
+    }
+
+    /// <summary>Starts / stops the second camera to match what is wanted now. It only runs while wanted: when off, the app does
+    /// exactly what it did before this option existed.</summary>
+    private void UpdateSecondCamera()
+    {
+        bool want = _alwaysSendSecondCamera || Time.unscaledTime < _stereoUntil;
+        if (!want && _secondCamera == null) return;
+        if (_secondCamera == null)
+        {
+            var go = new GameObject("GloveSecondCamera");
+            go.SetActive(false); // properties can only be set while the camera is not running
+            go.transform.SetParent(transform, false);
+            _secondCamera = go.AddComponent<PassthroughCameraAccess>();
+            _secondCamera.enabled = false;
+            _secondCamera.CameraPosition = _passthroughCamera.CameraPosition == PassthroughCameraAccess.CameraPositionType.Right
+                ? PassthroughCameraAccess.CameraPositionType.Left
+                : PassthroughCameraAccess.CameraPositionType.Right;
+            _secondCamera.RequestedResolution = _passthroughCamera.RequestedResolution;
+            _secondCamera.MaxFramerate = _passthroughCamera.MaxFramerate;
+        }
+        if (_secondCamera.gameObject.activeSelf != want)
+        {
+            if (want) _secondCamera.enabled = true; // it disables itself when it could not start
+            _secondCamera.gameObject.SetActive(want);
+            _stereoLogged = false;
+        }
+        if (want && !_stereoLogged && _secondCamera.IsPlaying)
+        {
+            _stereoLogged = true;
+            Pose a = _passthroughCamera.GetCameraPose(), b = _secondCamera.GetCameraPose();
+            Vector3 rel = Quaternion.Inverse(a.rotation) * (b.position - a.position);
+            Vector3 relRot = (Quaternion.Inverse(a.rotation) * b.rotation).eulerAngles;
+            Quaternion relQ = Quaternion.Inverse(a.rotation) * b.rotation;
+            var ia = _passthroughCamera.Intrinsics;
+            var ib = _secondCamera.Intrinsics;
+            // How the two cameras sit relative to each other, as the headset reports it (fixed at the factory). The PC-side
+            // analysis otherwise has to estimate this from the glove points of each recording, which leaves the depth scale loose
+            // (the estimated angle between the cameras varied by several degrees between recordings = tens of % in depth).
+            string text = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "main {0} {1}x{2} focal {3:F3} {4:F3} centre {5:F3} {6:F3} sensor {7}x{8}\n" +
+                "second {9} {10}x{11} focal {12:F3} {13:F3} centre {14:F3} {15:F3} sensor {16}x{17}\n" +
+                "second_in_main position_m {18:F5} {19:F5} {20:F5} rotation_xyzw {21:F6} {22:F6} {23:F6} {24:F6} euler_deg {25:F3} {26:F3} {27:F3}\n",
+                _passthroughCamera.CameraPosition, _passthroughCamera.CurrentResolution.x, _passthroughCamera.CurrentResolution.y,
+                ia.FocalLength.x, ia.FocalLength.y, ia.PrincipalPoint.x, ia.PrincipalPoint.y, ia.SensorResolution.x, ia.SensorResolution.y,
+                _secondCamera.CameraPosition, _secondCamera.CurrentResolution.x, _secondCamera.CurrentResolution.y,
+                ib.FocalLength.x, ib.FocalLength.y, ib.PrincipalPoint.x, ib.PrincipalPoint.y, ib.SensorResolution.x, ib.SensorResolution.y,
+                rel.x, rel.y, rel.z, relQ.x, relQ.y, relQ.z, relQ.w, relRot.x, relRot.y, relRot.z);
+            Debug.Log("[GloveLiveStreamer] second camera on\n" + text);
+            try { System.IO.File.WriteAllText(System.IO.Path.Combine(Application.persistentDataPath, "glove_stereo_calib.txt"), text); }
+            catch (Exception e) { Debug.LogWarning("[GloveLiveStreamer] could not write glove_stereo_calib.txt: " + e.Message); }
+        }
+    }
+
     private static void WriteBigEndian(byte[] buf, int offset, uint v)
     {
         buf[offset] = (byte)(v >> 24); buf[offset + 1] = (byte)(v >> 16);
@@ -463,6 +548,7 @@ public class GloveLiveStreamer : MonoBehaviour
             UpdateStatusText();
             return;
         }
+        UpdateSecondCamera();
         // An image finished reading while the worker was busy -> hand it over as soon as the worker is free
         if (_queuedSlot != null && !_workerBusy)
         {
@@ -507,6 +593,13 @@ public class GloveLiveStreamer : MonoBehaviour
                 var remote = new System.Net.IPEndPoint(System.Net.IPAddress.Any, 0);
                 byte[] data = _discoveryClient.Receive(ref remote);
                 string msg = System.Text.Encoding.UTF8.GetString(data);
+                // Options the PC wants while it runs (sent next to the beacon, every second): "GLOVE_OPTIONS|stereo=1" = send both
+                // cameras. An older PC program never sends this, an older headset app ignores it.
+                if (msg.StartsWith("GLOVE_OPTIONS|"))
+                {
+                    _stereoUntil = msg.Contains("stereo=1") ? Time.unscaledTime + 5f : -999f;
+                    continue;
+                }
                 if (!msg.StartsWith("GLOVE_SERVER|")) continue;
 
                 string portText = msg.Substring("GLOVE_SERVER|".Length);
@@ -597,6 +690,26 @@ public class GloveLiveStreamer : MonoBehaviour
             _readbackStartTime = Time.unscaledTime;
             int id = ++_readbackId;
             int fid = _frameId;
+            // Both cameras: only when the second one is running at the same size and the header (which tells the PC how to cut
+            // the picture) is being sent; otherwise this image goes out as one camera, exactly as before.
+            Texture tex2 = null;
+            if (header != null && _secondCamera != null && _secondCamera.isActiveAndEnabled && _secondCamera.IsPlaying &&
+                _secondCamera.CurrentResolution == res)
+                tex2 = _secondCamera.GetTexture();
+            SendingSecondCamera = tex2 != null;
+            if (tex2 != null)
+            {
+                DateTime exposure2 = _secondCamera.Timestamp;
+                float apart = exposure.Ticks > 0 && exposure2.Ticks > 0 ? (float)(exposure2 - exposure).TotalMilliseconds : 0f;
+                byte[] header2 = BuildStereoHeader(apart);
+                bool mainIsRight = header2[22] == 1;
+                _stereoParts = 0;
+                _stereoSlot = null;
+                AsyncGPUReadback.Request(tex, 0, req => { if (id == _readbackId) OnStereoReadback(req, w, h, header2, fid, mainIsRight ? 1 : 0); });
+                AsyncGPUReadback.Request(tex2, 0, req => { if (id == _readbackId) OnStereoReadback(req, w, h, header2, fid, mainIsRight ? 0 : 1); });
+                _mainThreadMs = (float)t0.Elapsed.TotalMilliseconds;
+                return true;
+            }
             // The texture's own format (R8G8B8A8, sRGB), same as GetColors(); requesting a different format can make the GPU decode sRGB -> a dark image.
             AsyncGPUReadback.Request(tex, 0, req => { if (id == _readbackId) OnReadback(req, w, h, header, fid); });
             _mainThreadMs = (float)t0.Elapsed.TotalMilliseconds;
@@ -638,6 +751,51 @@ public class GloveLiveStreamer : MonoBehaviour
         slot.HeaderLength = header != null ? header.Length : 0;
         if (header != null) Array.Copy(header, slot.Header, header.Length);
         _mainThreadMs += (float)t0.Elapsed.TotalMilliseconds;
+        if (_workerBusy) _queuedSlot = slot;
+        else Dispatch(slot);
+    }
+
+    /// <summary>Two-camera picture: the GPU returns the two images one after the other (main thread). Each is copied into its half
+    /// of ONE picture (half 0 = left, 1 = right); when both are in, the picture goes to the worker like a single image, twice as wide.
+    /// Nothing else is captured in between (_readbackPending), so the slot chosen for the first half is still free for the second.</summary>
+    private void OnStereoReadback(AsyncGPUReadbackRequest req, int w, int h, byte[] header, int frameId, int half)
+    {
+        if (!isActiveAndEnabled || !_workerRunning)
+        {
+            _readbackPending = false;
+            return;
+        }
+        var colors = req.hasError ? default : req.GetData<Color32>();
+        if (req.hasError || colors.Length != w * h)
+        {
+            _readbackId++; // drops the other half of this picture when it comes back
+            _readbackPending = false;
+            _failCount++;
+            _lastStatus = "Loi doc anh GPU (2 camera)";
+            return;
+        }
+        var t0 = System.Diagnostics.Stopwatch.StartNew();
+        if (_stereoParts == 0)
+        {
+            _stereoSlot = _workerBusy && _workerSlot == _slots[0] ? _slots[1] : _slots[0];
+            if (_stereoSlot.Pixels == null || _stereoSlot.Pixels.Length != 2 * w * h) _stereoSlot.Pixels = new Color32[2 * w * h];
+        }
+        Color32[] dst = _stereoSlot.Pixels;
+        int offset = half * w, stride = 2 * w;
+        for (int y = 0; y < h; y++) NativeArray<Color32>.Copy(colors, y * w, dst, y * stride + offset, w);
+        _stereoParts |= 1 << half;
+        _mainThreadMs += (float)t0.Elapsed.TotalMilliseconds;
+        if (_stereoParts != 3) return;
+
+        _readbackPending = false;
+        _timings[frameId % PoseHistory].Readback = ClockNow;
+        FrameSlot slot = _stereoSlot;
+        slot.Width = stride;
+        slot.Height = h;
+        slot.FrameId = frameId;
+        slot.Downscale = Mathf.Max(1, header[21]);
+        slot.HeaderLength = header.Length;
+        Array.Copy(header, slot.Header, header.Length);
         if (_workerBusy) _queuedSlot = slot;
         else Dispatch(slot);
     }
@@ -710,7 +868,7 @@ public class GloveLiveStreamer : MonoBehaviour
         string target = (_useAutoDiscovery && !string.IsNullOrEmpty(_discoveredIp))
             ? $"{_discoveredIp}:{_discoveredPort} (tu tim)"
             : (_useAutoDiscovery ? "dang do tim..." : $"{_pcIpAddress}:{_pcPort}");
-        _statusText.text = $"Glove Live Streamer\nSent: {_sentCount}  Failed: {_failCount}\n" +
+        _statusText.text = $"Glove Live Streamer{(SendingSecondCamera ? " (2 camera)" : "")}\nSent: {_sentCount}  Failed: {_failCount}\n" +
                             $"-> {target}\nLast: {_lastStatus}\n" +
                             $"ms: main {_mainThreadMs:F1} | encode {_encodeMs:F1} | send {_sendMs:F1}";
     }
