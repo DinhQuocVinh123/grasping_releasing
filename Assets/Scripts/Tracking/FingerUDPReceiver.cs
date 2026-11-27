@@ -455,6 +455,10 @@ public class FingerUDPReceiver : MonoBehaviour
             // Index bones just before the previous frame was rendered vs where the solver put those joints (mm; > a few mm = something
             // else moved the bones after us, e.g. HandVisual)
             head.Append(",rgap_mm,rgap_idx_deg,rgap_meta_deg,rgap_scale,tipgap_raw_mm,tipgap_mm,tip_open,thumb_hidden,index_hidden,index_pointing");
+            // RAW Quest finger joints (thumb 4, index 5; GloveWristStabilizer.RawFingerJoints, Quest joint space, m), Quest index
+            // pinch strength, Quest thumb / index high confidence. Read by tools/analysis/quest_finger_check.py.
+            for (int i = 0; i < 9; i++) head.Append($",qf{i}x,qf{i}y,qf{i}z");
+            head.Append(",qpinch,qthumbconf,qindexconf");
             _diag.WriteLine(head.ToString());
             Debug.Log($"[FingerUDPReceiver] Writing diagnostics to {path}", this);
         }
@@ -538,6 +542,14 @@ public class FingerUDPReceiver : MonoBehaviour
           .Append(',').Append(ok && s.ThumbHidden ? 1 : 0)
           .Append(',').Append(ok && s.IndexHidden ? 1 : 0)
           .Append(',').Append(ok && s.IndexPointing ? 1 : 0);
+        for (int i = 0; i < 9; i++)
+        {
+            Vector3 j = q != null ? q.RawFingerJoints[i] : Vector3.zero;
+            sb.Append(',').Append(j.x.ToString("F4", inv)).Append(',').Append(j.y.ToString("F4", inv)).Append(',').Append(j.z.ToString("F4", inv));
+        }
+        sb.Append(',').Append((q != null ? q.RawIndexPinch : 0f).ToString("F2", inv))
+          .Append(',').Append(q != null && q.RawThumbHighConfidence ? 1 : 0)
+          .Append(',').Append(q != null && q.RawIndexHighConfidence ? 1 : 0);
         _diag.WriteLine(sb);
         if (Time.frameCount % 72 == 0) _diag.Flush(); // no data lost if the app is closed abruptly
     }

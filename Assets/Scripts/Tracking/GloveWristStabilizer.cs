@@ -57,6 +57,20 @@ public class GloveWristStabilizer : Hand
     public bool RawHighConfidence { get; private set; }
     /// <summary>Time.realtimeSinceStartup when the latest raw data arrived.</summary>
     public float RawTime { get; private set; }
+    /// <summary>RAW Quest finger joints of the latest update, in the Quest's own joint space (HandDataAsset.JointPoses, the same
+    /// space for all joints, so distances and angles are meaningful): thumb metacarpal, proximal, distal, tip, then index
+    /// metacarpal, proximal, intermediate, distal, tip (glove_diag columns qf*). Used to measure whether the Quest's finger poses
+    /// of the GLOVED hand are usable (tools/analysis/quest_finger_check.py).</summary>
+    public readonly Vector3[] RawFingerJoints = new Vector3[9];
+    public static readonly HandJointId[] RawFingerJointIds =
+    {
+        HandJointId.HandThumb1, HandJointId.HandThumb2, HandJointId.HandThumb3, HandJointId.HandThumbTip,
+        HandJointId.HandIndex0, HandJointId.HandIndex1, HandJointId.HandIndex2, HandJointId.HandIndex3, HandJointId.HandIndexTip
+    };
+    /// <summary>Quest's own index pinch strength (0..1) and finger confidences (thumb, index) of the latest update.</summary>
+    public float RawIndexPinch { get; private set; }
+    public bool RawThumbHighConfidence { get; private set; }
+    public bool RawIndexHighConfidence { get; private set; }
 
     private readonly HandDataAsset _last = new HandDataAsset();
     private IOneEuroFilter<Vector3> _posFilter;
@@ -182,6 +196,10 @@ public class GloveWristStabilizer : Hand
         RawWorldRoot = toWorld != null ? toWorld.ToWorldPose(data.Root) : data.Root;
         RawHighConfidence = data.IsHighConfidence;
         RawTime = Time.realtimeSinceStartup;
+        for (int i = 0; i < RawFingerJointIds.Length; i++) RawFingerJoints[i] = data.JointPoses[(int)RawFingerJointIds[i]].position;
+        RawIndexPinch = data.FingerPinchStrength[(int)HandFinger.Index];
+        RawThumbHighConfidence = data.IsFingerHighConfidence[(int)HandFinger.Thumb];
+        RawIndexHighConfidence = data.IsFingerHighConfidence[(int)HandFinger.Index];
     }
 
     private void Output(HandDataAsset data, Vector3 pos, Quaternion rot, float dt, bool alreadyFiltered)
