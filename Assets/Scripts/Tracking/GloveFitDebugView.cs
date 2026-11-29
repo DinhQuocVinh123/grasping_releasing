@@ -17,7 +17,8 @@ public class GloveFitDebugView : MonoBehaviour
     [SerializeField] private ImageHandSolver _solver;
     [Tooltip("Unlit material with vertex colours (Sprites/Default). Empty = created at start.")]
     [SerializeField] private Material _material;
-    [SerializeField] private bool _visible = true;
+    [Tooltip("Shown at start. Off for user studies: the rays sit on the hand and distract.")]
+    [SerializeField] private bool _visible = false;
     [Tooltip("How far each ray is drawn from the camera (m).")]
     [SerializeField] private float _rayLength = 0.6f;
     [SerializeField] private float _rayWidth = 0.0015f;
