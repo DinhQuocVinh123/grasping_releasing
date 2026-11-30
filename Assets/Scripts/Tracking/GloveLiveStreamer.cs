@@ -50,6 +50,12 @@ public class GloveLiveStreamer : MonoBehaviour
     [Tooltip("Minimum time between two sent frames (s). 0.05 = at most ~20 FPS; " +
              "no need to exceed what the PC can actually process -- Wi-Fi / GPU are the bottleneck.")]
     [SerializeField] private float _sendIntervalSeconds = 0.05f;
+    [Tooltip("When a send is due, capture on the frame the camera delivers a NEW image (PassthroughCameraAccess.IsUpdatedThisFrame), " +
+             "not on whatever frame the timer fires. 17/11 on the headset, exposure -> capture: median 28 ms, but 29% of images " +
+             "were one camera frame older (36-45 ms) because the 72 Hz timer and the 60 Hz camera do not line up.")]
+    [SerializeField] private bool _waitForFreshImage = true;
+    [Tooltip("Wait at most this long for a new camera image after a send is due (s), then capture anyway (camera ~60 fps = 0.017 s).")]
+    [SerializeField] private float _maxFreshWaitSeconds = 0.025f;
     [Tooltip("JPEG quality (0-100). Lower = faster to send, less Wi-Fi congestion, but the model may be slightly less accurate.")]
     [SerializeField] private int _jpegQuality = 80;
     [Tooltip("Downscale the image before encoding (worker thread): 1 = original, 2 = half in each direction (4x fewer pixels). JPEG encoding, " +
@@ -106,6 +112,7 @@ public class GloveLiveStreamer : MonoBehaviour
     private volatile bool _workerBusy;        // still encoding / sending the previous frame -> skip this one
     private bool _readbackPending;            // waiting for the GPU to return the image (AsyncGPUReadback) -> no new capture yet
     private float _lastStatusTime = -999f, _readbackStartTime;
+    private float _sendDueSince = -1f;        // when the current send became due (waiting for a fresh camera image), -1 = not due
     private int _readbackId;                  // images the GPU returns late (after we stopped waiting) are dropped
     private volatile bool _connectionBroken;  // the worker reports a lost connection, the main thread closes it
     private Color32[] _flipBuffer;            // used by the worker thread only
@@ -560,8 +567,25 @@ public class GloveLiveStreamer : MonoBehaviour
         {
             return;
         }
+        // Due: take the image on the frame the camera delivers a new one (the camera updates first, execution order -100), so it
+        // is not one camera frame old already; after _maxFreshWaitSeconds capture anyway.
+        if (_sendDueSince < 0f) _sendDueSince = Time.time;
+        if (_waitForFreshImage && !_passthroughCamera.IsUpdatedThisFrame && Time.time - _sendDueSince < _maxFreshWaitSeconds)
+        {
+            return;
+        }
         // Only count as sent when a new image was REALLY captured; if busy, retry next frame instead of skipping a whole 0.05 s slot
-        if (TrySendFrame()) _lastSendTime = Time.time;
+        // (the next slot counts from when this one became due, so waiting for the camera does not lower the send rate; a busy
+        // GPU / worker restarts the wait, so the image taken once it is free is a fresh one too)
+        if (TrySendFrame())
+        {
+            _lastSendTime = _sendDueSince;
+            _sendDueSince = -1f;
+        }
+        else
+        {
+            _sendDueSince = Time.time;
+        }
         UpdateStatusText();
     }
 
