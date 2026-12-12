@@ -1,0 +1,14 @@
+{
+	"folders": [
+		{
+			"path": "../../.."
+		},
+		{
+			"name": "VR_Firmware",
+			"path": "C:/Users/Dinh Quoc Vinh (SHC)/Documents/PlatformIO/Projects/VR_Firmware"
+		}
+	],
+	"settings": {
+		"python-envs.defaultEnvManager": "ms-python.python:system"
+	}
+}
