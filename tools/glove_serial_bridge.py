@@ -60,6 +60,12 @@ Usage
     python glove_serial_bridge.py --port COM5
     python glove_serial_bridge.py --dry-run            # no Arduino: show the lines instead
     python glove_serial_bridge.py --port COM5 --length-source external   # L from the CV model
+    python glove_serial_bridge.py --port udp:10.42.0.20     # Mega on another computer (serial_udp_link.py)
+    python glove_serial_bridge.py --port udp:10.42.0.20,10.42.0.31   # every line to both computers
+
+--port udp:HOST[:PORT] sends the H lines over the network to another computer that runs
+serial_udp_link.py (UDP 5030 by default) and has the Mega plugged in; the Mega's lines
+come back the same way. That computer sends REST to the Mega by itself when the relay goes silent.
 Options: --baud 115200  --rate 50  --timeout 0.2  --log run.csv  --quiet
          --dorsal-arm 0.012  --rest-bar 1.0  --model tools/actuator_model/pfl_coefficients.json
          --length-source unity|external  --length-port 5013  --length-timeout 0.5
@@ -76,6 +82,7 @@ CMD_PORT, TLM_PORT, PROTOCOL_VERSION = 5011, 5012, 3       # GloveEsp32Protocol.
 CMD_FLOATS, TLM_FLOATS = 16, 16
 FAULT_LINK_LOST = 1 << 4
 LENGTH_PORT = 5013                                          # external actuator lengths (send_actuator_length.py)
+UDP_LINK_PORT = 5030                                        # --port udp:HOST -> serial_udp_link.py on HOST
 
 
 # ------------------------------------------------------------------ helpers
@@ -240,7 +247,52 @@ def cut_describe(mode, cut):
     return "on/off (ON above %.2f N, OFF below %.2f N, at least %.2f s)" % (cut.on_n, cut.off_n, cut.min_on_s)
 
 
+class UdpSerialPort:
+    """--port udp:HOST[:PORT][,HOST2[:PORT]...]: the Mega sits on another computer that runs
+    serial_udp_link.py; several computers, comma-separated, each get every line.
+    Looks like the few pyserial calls the relay uses: write(), in_waiting, read(), close().
+    One H line per UDP packet out; every line a Mega prints comes back as one packet."""
+
+    def __init__(self, spec):
+        self.addrs = []
+        for item in spec[len("udp:"):].split(","):
+            host, _, port = item.strip().partition(":")
+            self.addrs.append((socket.gethostbyname(host), int(port or UDP_LINK_PORT)))
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        self.buf = b""
+
+    def write(self, data):
+        for addr in self.addrs:
+            try:
+                self.sock.sendto(data, addr)
+            except OSError:
+                pass             # one unreachable computer must not stop the others; next line in 20 ms
+        return len(data)
+
+    @property
+    def in_waiting(self):
+        while True:
+            try:
+                data, _ = self.sock.recvfrom(512)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:      # Windows: ICMP "port unreachable" while the link is not running yet
+                break
+            self.buf += data
+        return len(self.buf)
+
+    def read(self, n):
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def close(self):
+        self.sock.close()
+
+
 def open_serial(port, baud, reset_wait):
+    if port.lower().startswith("udp:"):
+        return UdpSerialPort(port)
     import serial   # pyserial
     s = serial.Serial()
     s.port, s.baudrate, s.timeout, s.write_timeout = port, baud, 0, 0.05
@@ -476,7 +528,8 @@ def list_ports():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", help="Arduino serial port, e.g. COM5 or /dev/ttyACM0")
+    ap.add_argument("--port", help="Arduino serial port, e.g. COM5 or /dev/ttyACM0; or udp:HOST[:PORT] for a Mega "
+                                   "on another computer running serial_udp_link.py")
     ap.add_argument("--baud", type=int, default=115200, help="must match Serial.begin() in the sketch")
     ap.add_argument("--rate", type=float, default=50.0, help="lines per second to the Arduino")
     ap.add_argument("--timeout", type=float, default=0.2, help="Unity silent this long -> send zeros (s)")
