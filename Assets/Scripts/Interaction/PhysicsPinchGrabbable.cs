@@ -69,6 +69,10 @@ public class PhysicsPinchGrabbable : MonoBehaviour
     public bool IsHeld => _heldBy >= 0;
     /// <summary>Maximum sink of a fingertip into the surface (m); 0 = rigid.</summary>
     public float SoftDepth => _softDepth;
+    /// <summary>Rigidbody mass (kg), for HapticRenderer's weight rendering.</summary>
+    public float Mass => _rb != null ? _rb.mass : GetComponent<Rigidbody>().mass;
+    /// <summary>Friction coefficient between finger and object implied by the friction cone: mu = tan(cone angle).</summary>
+    public float FrictionCoefficient => Mathf.Tan(Mathf.Clamp(_frictionConeDeg, 5f, 85f) * Mathf.Deg2Rad);
 
     /// <summary>The thumb and index tip transforms of every hand that can touch this object (for SoftBodyDent).</summary>
     public void GetFingertips(List<Transform> tips)

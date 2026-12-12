@@ -44,6 +44,18 @@ public class HapticRenderer : MonoBehaviour
              "Off = each finger uses its own depth, direction from the object centre to the fingertip.")]
     [SerializeField] private bool _equalPinchForces = true;
 
+    [Header("Weight of a held cube")]
+    [Tooltip("While a PhysicsPinchGrabbable is HELD by this hand and the finger touches it, add its weight to the finger force: " +
+             "each of the two fingers carries half of m*g, pointing down (the object pulls the finger pads down). " +
+             "Off = force from squeeze depth only, every cube feels the same whatever its mass.")]
+    [SerializeField] private bool _renderWeight = true;
+    [Tooltip("Multiplies the rendered weight. 1 = real m*g.")]
+    [SerializeField] private float _weightGain = 1f;
+    [Tooltip("Also raise the squeeze (normal) force to at least what friction needs to hold that weight: " +
+             "sideways weight share / mu, mu = tan(the cube's friction cone). A heavier cube then presses the pads harder too, " +
+             "as a real one would when lifted.")]
+    [SerializeField] private bool _weightMinimumGrip = true;
+
     /// <summary>Current state of one finger, for display / logging.</summary>
     [Serializable]
     public struct FingerState
@@ -204,10 +216,32 @@ public class HapticRenderer : MonoBehaviour
         state.forceNewton = touching && target != null
             ? normal * (state.pressure01 * MaterialOf(target).MaxForceNewton)
             : Vector3.zero;
+        if (_renderWeight && touching) state.forceNewton = AddWeight(state.forceNewton, normal, tip);
         _state[f] = state;
         _previousDepth[f] = tipValid ? depth : float.NegativeInfinity;
 
         foreach (var glove in _gloves) glove.SetPressure(finger, state.pressure01);
+    }
+
+    /// <summary>Held cube: the finger also carries half the cube's weight (straight down), and -- if _weightMinimumGrip -- at least
+    /// the squeeze friction needs to hold it. Two fingers together then carry exactly m*g. Not held by this hand: unchanged.</summary>
+    private Vector3 AddWeight(Vector3 force, Vector3 normal, Transform tip)
+    {
+        PhysicsPinchGrabbable held = null;
+        foreach (var cube in CurrentCubes())
+            if (cube != null && cube.isActiveAndEnabled && cube.IsHoldingTip(tip)) { held = cube; break; }
+        if (held == null || normal.sqrMagnitude < 1e-10f) return force;
+
+        normal.Normalize();
+        Vector3 share = Physics.gravity * (0.5f * held.Mass * Mathf.Max(0f, _weightGain)); // N, this finger's half, pointing down
+        if (_weightMinimumGrip)
+        {
+            float sideways = Vector3.ProjectOnPlane(share, normal).magnitude;  // part friction has to carry
+            float grip = sideways / held.FrictionCoefficient;                  // squeeze needed for that friction
+            float squeeze = Vector3.Dot(force, normal);
+            if (squeeze < grip) force += normal * (grip - squeeze);
+        }
+        return force + share;
     }
 
     private void UpdateGrabEvents(System.Collections.Generic.IReadOnlyList<SquishyPinchable> objects)
